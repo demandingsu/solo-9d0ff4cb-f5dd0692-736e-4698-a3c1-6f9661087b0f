@@ -18,6 +18,10 @@
 6. `POST /api/batches/{id}/complete`：报完工，登记本轮各页**实收字数**（可与用字表不同，允许损耗为 0）。
    - 同一页重复上报只入账一次（`page_actuals.page_id`、`return_records.page_id` 双唯一约束 + 状态机 + 重复流水）；
    - 对样未齐的页，实收先暂存，待伙伴报完工的那一轮一并入账；
+   - **同拆报工**：对样页报完工的**同一请求**里可一并点报留版页实收（两版先后顺序不限）——
+     填了以本次为准（填 0 计零），没填沿用先前登记的数；两版一起入账。
+     留版页的对样页不在同一请求完工时，重报仍标 `already_reported_waiting_pair` 重复；
+   - 同一请求中任一上报非法（如夹带未开排页），整单回滚：各页状态、散字与已登记实收保持不变；
    - **实报即使让余页变得无解也照收**（200），之后 `plan` 自动按真实散字（实数）重新试排。
 7. 每次散字变动都写 `loose_ledger`（seed / issue / return / adjust），可用 `/api/batches/{id}/ledger` 核对。
 
@@ -60,6 +64,10 @@ export PRINTING_DB=$PWD/data/printing.db   # 不设则默认 ./data/printing.db
    - `POST /api/batches/demo-qianziwen/complete`，body
      `{"reports": [{"page_id": "<同一 page_id>", "actual": <该页 usage 原样复制>}]}`。
    - 打印 P03 完工后看响应 `waiting_pair`（P03 留版不还字）；打印 P04 完工时 `posted` 一次含 P03、P04 两版。
+   - **同拆报工**：P03 留版后，开排 P04，然后一次 `complete` 的 `reports` 里同时放
+     `{"page_id": "<P03>", "actual": <P03 实收>}` 和 `{"page_id": "<P04>", "actual": <P04 实收>}`
+     （先后顺序不限）——P03 按本次实收入账（`accepted` 中 `same_split: true`），不再被误判重复按估数还字；
+     P03 的 `actual` 留空则沿用先前登记数。
 5. 再对任意已入账页发一次 `complete`（可故意填 `count: 999`）——响应 `duplicates` 标记 `already_returned`，
    `GET /api/batches/demo-qianziwen/returns` 仍是 10 条，散字不变。
 6. 损耗 → 无解 → 按实数重排：
@@ -106,9 +114,9 @@ python3 scripts/selftest.py http://127.0.0.1:8000
 ```
 
 - `tests/test_solver.py`：求解器纯逻辑（对样峰值、强制打头陷阱、14 页无解性能、资源不足）。
-- `tests/test_api_flow.py`：11 个端到端用例，覆盖幸福路径守恒、幂等、闸门陷阱、实报无解照收、
-  工位占用、14 页上限、对样同拆、404/409、重置等。
-- `scripts/selftest.py`：95 项真实 HTTP 断言（标准库实现，可对 Docker 起来的服务直接跑）。
+- `tests/test_api_flow.py`：17 个端到端用例，覆盖幸福路径守恒、幂等、闸门陷阱、实报无解照收、
+  工位占用、14 页上限、对样同拆、**同拆报工（留版实收以本次为准/顺序无关/空表沿用登记/填 0 计零/失败整单回滚/对样未同报仍重复）**、404/409、重置等。
+- `scripts/selftest.py`：144 项真实 HTTP 断言（标准库实现，可对 Docker 起来的服务直接跑）。
 
 ## 目录结构
 
@@ -120,8 +128,8 @@ app/
   service.py   # 业务规则与事务（建批/规划/开排/完工/重置）
   seed.py      # 《千字文》演示种子
   main.py      # FastAPI 路由、异常处理、启动播种
-tests/         # pytest 套件（17 用例）
-scripts/selftest.py  # 对运行中服务的 95 项 HTTP 自测
+tests/         # pytest 套件（23 用例）
+scripts/selftest.py  # 对运行中服务的 144 项 HTTP 自测
 Dockerfile / docker-compose.yml / requirements*.txt
 ```
 

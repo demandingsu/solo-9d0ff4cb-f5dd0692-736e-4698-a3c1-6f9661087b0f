@@ -42,6 +42,7 @@ APP_DESC = """
 * `GET /api/batches/{id}/plan`：空台（或当前局面）按用字表预计还字，DFS 排出能印完余页的顺序，无解给出中文诊断；
 * `POST /api/batches/{id}/dispatch`：**工位空闲 + 所选页打头也能印完余页**才发齐该页用字开排；否则 409 且散字照旧；
 * `POST /api/batches/{id}/complete`：报完工，登记本轮可拆各版的**实收字数**；对样两页都印完才同拆还字；
+  对样页报完工的**同一请求**可一并点报留版页实收（同拆报工：填了以本次为准、填 0 计零，没填沿用先前登记数）；
   同一页重复上报只入账一次；实报造成余页无解也照收，下次规划按实数试排。
 
 演示种子批次 `demo-qianziwen`（《千字文》10 页，含 P03↔P04、P07↔P08 两对样页）在首次启动时自动写入。
@@ -178,7 +179,7 @@ def dispatch(batch_id: str, req: DispatchRequest, db=Depends(get_db)):
     "/api/batches/{batch_id}/complete",
     response_model=CompleteResponse,
     tags=["完工还字"],
-    summary="报完工：登记本轮可拆各版实收字数；重复报同一页只入账一次",
+    summary="报完工：登记本轮可拆各版实收字数；对样两页可同一请求同拆报工；重复报同一页只入账一次",
 )
 def complete(batch_id: str, req: CompleteRequest, db=Depends(get_db)):
     return service.complete_reports(db, batch_id, req)

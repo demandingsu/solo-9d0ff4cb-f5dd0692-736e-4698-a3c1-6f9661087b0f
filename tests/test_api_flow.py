@@ -259,6 +259,218 @@ def test_actual_shortfall_accepted_then_plan_uses_real_counts(client, loose_map)
     assert loose_map().get(("丙", 16)) == 5  # 3 + 2 补字；对样全退 5
 
 
+# ---------------------------------------------------------------- 同拆报工（对样两页同一请求一起拆）
+
+SAME_SPLIT_BATCH = {
+    "name": "同拆报工批次",
+    "pages": [
+        {"code": "S1", "title": "单页", "usage": [{"char": "丁", "size": 16, "count": 2}]},
+        {"code": "A", "title": "对样A", "pair_code": "B",
+         "usage": [{"char": "丁", "size": 16, "count": 3}]},
+        {"code": "B", "title": "对样B", "pair_code": "A",
+         "usage": [{"char": "丁", "size": 16, "count": 2}]},
+    ],
+}
+
+
+def _setup_same_split(client, stock=6):
+    """丁(16) 补到 stock，建 S1(单页) + A↔B(对样) 批次，返回 (batch_id, {code: page_id})。"""
+    r = client.post("/api/loose/adjust", json={"items": [{"char": "丁", "size": 16, "delta": stock}]})
+    assert r.status_code == 200, r.text
+    r = client.post("/api/batches", json=SAME_SPLIT_BATCH)
+    assert r.status_code == 201, r.text
+    bid = r.json()["id"]
+    ids = {p["code"]: p["id"] for p in client.get(f"/api/batches/{bid}").json()["pages"]}
+    return bid, ids
+
+
+def _dispatch(client, bid, pid):
+    r = client.post(f"/api/batches/{bid}/dispatch", json={"page_id": pid})
+    assert r.status_code == 200, r.text
+
+
+def _complete(client, bid, reports):
+    return client.post(f"/api/batches/{bid}/complete", json={"reports": reports})
+
+
+def test_same_split_report_posts_retained_actual_not_estimate(client, loose_map):
+    """留版页同一请求点出的实收，不得被当成重复上报而按估数还字。"""
+    bid, ids = _setup_same_split(client)
+
+    # A 先印完：空实收 -> 按用字表估数 丁×3 登记，留版等 B
+    _dispatch(client, bid, ids["A"])
+    c = _complete(client, bid, [{"page_id": ids["A"], "actual": []}])
+    assert c.status_code == 200 and c.json()["posted"] == []  # 对样未齐，留版
+    assert loose_map().get(("丁", 16)) == 3  # 6 - 3（发字）
+
+    # B 开排后，同一请求同拆报工：A 实收 丁×2（损耗 1），B 实收 丁×2
+    _dispatch(client, bid, ids["B"])
+    assert loose_map().get(("丁", 16)) == 1
+    r = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+    ])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # A 是同拆受理，不是重复
+    assert any(a["page_id"] == ids["A"] and a.get("same_split") for a in body["accepted"])
+    assert not any(d["page_id"] == ids["A"] for d in body["duplicates"])
+    # 两版一起入账，A 按实收 2（不是估数 3）
+    posted = {f["code"]: f["returns"] for f in body["posted"]}
+    assert set(posted) == {"A", "B"}
+    assert posted["A"] == [{"char": "丁", "size": 16, "count": 2}]
+    assert posted["B"] == [{"char": "丁", "size": 16, "count": 2}]
+    # 散字按实收入账：1 + 2 + 2 = 5
+    assert loose_map().get(("丁", 16)) == 5
+
+    # 页详情与还字记录都显示入账实数
+    batch = client.get(f"/api/batches/{bid}").json()
+    pa = next(p for p in batch["pages"] if p["code"] == "A")
+    assert pa["status"] == "returned"
+    assert pa["actual"] == [{"char": "丁", "size": 16, "count": 2}]
+    recs = {r["code"]: r["returns"] for r in client.get(f"/api/batches/{bid}/returns").json()["items"]}
+    assert recs["A"] == [{"char": "丁", "size": 16, "count": 2}]
+    assert recs["B"] == [{"char": "丁", "size": 16, "count": 2}]
+
+    # 拆版后重报两页都标重复，散字与入账不变
+    dup = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 9}]},
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 9}]},
+    ])
+    assert dup.status_code == 200
+    assert {d["reason"] for d in dup.json()["duplicates"]} == {"already_returned"}
+    assert loose_map().get(("丁", 16)) == 5
+    assert len(client.get(f"/api/batches/{bid}/returns").json()["items"]) == 2
+
+
+def test_same_split_report_order_in_request_does_not_matter(client, loose_map):
+    """同一请求先列哪版都一样：先列新完工页、再列留版页，结果相同。"""
+    bid, ids = _setup_same_split(client)
+    _dispatch(client, bid, ids["A"])
+    _complete(client, bid, [{"page_id": ids["A"],
+                             "actual": [{"char": "丁", "size": 16, "count": 3}]}])
+    _dispatch(client, bid, ids["B"])
+    # 先列 B（新完工）再列 A（留版同拆）
+    r = _complete(client, bid, [
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 1}]},
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+    ])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert any(a["page_id"] == ids["A"] and a.get("same_split") for a in body["accepted"])
+    posted = {f["code"]: f["returns"] for f in body["posted"]}
+    assert posted["A"] == [{"char": "丁", "size": 16, "count": 2}]
+    assert posted["B"] == [{"char": "丁", "size": 16, "count": 1}]
+    assert loose_map().get(("丁", 16)) == 4  # 1 + 2 + 1
+
+
+def test_same_split_empty_actual_keeps_registered(client, loose_map):
+    """同拆请求里没填留版实收，沿用先前登记的数。"""
+    bid, ids = _setup_same_split(client)
+    _dispatch(client, bid, ids["A"])
+    # A 首次报完工即登记实收 丁×2
+    _complete(client, bid, [{"page_id": ids["A"],
+                             "actual": [{"char": "丁", "size": 16, "count": 2}]}])
+    _dispatch(client, bid, ids["B"])
+    r = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": []},  # 留版实收未填
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+    ])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    acc_a = next(a for a in body["accepted"] if a["page_id"] == ids["A"])
+    assert acc_a["same_split"] is True
+    assert acc_a["actual"] == [{"char": "丁", "size": 16, "count": 2}]  # 沿用登记数
+    posted = {f["code"]: f["returns"] for f in body["posted"]}
+    assert posted["A"] == [{"char": "丁", "size": 16, "count": 2}]
+    assert loose_map().get(("丁", 16)) == 5  # 1 + 2 + 2
+
+
+def test_same_split_zero_actual_counts_as_zero_and_posts_despite_unsolvable(client, loose_map):
+    """实收填 0 就计零；即使余页因此无解，这笔实收也照常入账。"""
+    bid, ids = _setup_same_split(client)
+    _dispatch(client, bid, ids["A"])
+    _complete(client, bid, [{"page_id": ids["A"], "actual": []}])  # 估数 丁×3 登记
+    _dispatch(client, bid, ids["B"])
+    r = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 0}]},
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 0}]},
+    ])
+    assert r.status_code == 200, r.text  # 余页无解也照收
+    body = r.json()
+    posted = {f["code"]: f["returns"] for f in body["posted"]}
+    assert posted["A"] == [{"char": "丁", "size": 16, "count": 0}]
+    assert posted["B"] == [{"char": "丁", "size": 16, "count": 0}]
+    assert loose_map().get(("丁", 16)) == 1  # 6 - 3 - 2，0 实收不还字
+    # 余页 S1 需 丁×2，散字仅 1 -> 无解；但两版已入账
+    assert body["plan"]["feasible"] is False
+    batch = client.get(f"/api/batches/{bid}").json()
+    st = {p["code"]: p["status"] for p in batch["pages"]}
+    assert st["A"] == "returned" and st["B"] == "returned" and st["S1"] == "pending"
+    recs = {r["code"]: r["returns"] for r in client.get(f"/api/batches/{bid}/returns").json()["items"]}
+    assert recs["A"] == [{"char": "丁", "size": 16, "count": 0}]
+
+
+def test_same_split_request_rolls_back_cleanly_on_error(client, loose_map):
+    """同拆请求夹带非法上报：整单退回，各页原状态、散字和实收都保留。"""
+    bid, ids = _setup_same_split(client)
+    _dispatch(client, bid, ids["A"])
+    _complete(client, bid, [{"page_id": ids["A"],
+                             "actual": [{"char": "丁", "size": 16, "count": 2}]}])
+    _dispatch(client, bid, ids["B"])
+    assert loose_map().get(("丁", 16)) == 1
+
+    # 同一请求同拆报工，但夹带未开排的 S1 -> 整单 409 回滚
+    r = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 1}]},
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+        {"page_id": ids["S1"], "actual": []},
+    ])
+    assert r.status_code == 409 and r.json()["error"]["code"] == "not_dispatched"
+
+    batch = client.get(f"/api/batches/{bid}").json()
+    by_code = {p["code"]: p for p in batch["pages"]}
+    assert by_code["A"]["status"] == "printed"      # 原状态保留
+    assert by_code["A"]["actual"] == [{"char": "丁", "size": 16, "count": 2}]  # 实收未被改写
+    assert by_code["B"]["status"] == "dispatched"
+    assert by_code["S1"]["status"] == "pending"
+    assert loose_map().get(("丁", 16)) == 1          # 散字照旧
+    assert client.get(f"/api/batches/{bid}/returns").json()["items"] == []
+
+    # 退回后正常同拆仍可用
+    r2 = _complete(client, bid, [
+        {"page_id": ids["A"], "actual": [{"char": "丁", "size": 16, "count": 1}]},
+        {"page_id": ids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+    ])
+    assert r2.status_code == 200
+    assert {f["code"] for f in r2.json()["posted"]} == {"A", "B"}
+    assert loose_map().get(("丁", 16)) == 4  # 1 + 1 + 2
+
+
+def test_retained_page_report_without_pair_in_request_is_duplicate(client, loose_map):
+    """留版页的对样页不在同一请求完工时，重报仍是重复（原有幂等语义不变）。"""
+    bid, ids = _setup_same_split(client)
+    _dispatch(client, bid, ids["A"])
+    _complete(client, bid, [{"page_id": ids["A"],
+                             "actual": [{"char": "丁", "size": 16, "count": 3}]}])
+
+    # B 还未开排：重报 A -> 重复
+    r = _complete(client, bid, [{"page_id": ids["A"],
+                                 "actual": [{"char": "丁", "size": 16, "count": 1}]}])
+    assert r.status_code == 200
+    assert [d["reason"] for d in r.json()["duplicates"]] == ["already_reported_waiting_pair"]
+
+    # B 已开排但不在本请求中：重报 A 仍是重复
+    _dispatch(client, bid, ids["B"])
+    r2 = _complete(client, bid, [{"page_id": ids["A"],
+                                  "actual": [{"char": "丁", "size": 16, "count": 1}]}])
+    assert [d["reason"] for d in r2.json()["duplicates"]] == ["already_reported_waiting_pair"]
+    batch = client.get(f"/api/batches/{bid}").json()
+    pa = next(p for p in batch["pages"] if p["code"] == "A")
+    assert pa["status"] == "printed"
+    assert pa["actual"] == [{"char": "丁", "size": 16, "count": 3}]  # 登记数未被覆盖
+
+
 # ---------------------------------------------------------------- 工位 / 校验 / 404
 
 def test_station_busy_blocks_second_dispatch(client):

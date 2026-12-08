@@ -6,9 +6,13 @@
    所选页仍待排、且“该页打头”存在印完余页的可行顺序；全部满足才扣散字、
    置 ``dispatched``。任一不满足都抛 :class:`ServiceError`，事务回滚，
    散字照旧、页面状态不变。
-2. 完工上报（complete）对同一页只接受首次：已 ``printed`` / ``returned``
-   的页再次上报只记重复流水，不再入账。
-3. 对样两页都报完工后，两版才在同一轮拆版，按各自登记的实收字数入散字；
+2. 完工上报（complete）对同一页只入账一次：已 ``returned`` 的页再次上报只记
+   重复流水；已 ``printed``（留版等对样）的页，若对样页不在同一请求完工，
+   重报同样只记重复、不覆盖已登记实收。
+3. 对样两页都报完工后，两版才在同一轮拆版，按各自登记的实收字数入散字。
+   支持“同拆报工”：对样页报完工的**同一请求**里可一并点报留版页实收——
+   填了以本次为准（填 0 计零），没填沿用先前登记的数；整单任一上报非法
+   则全部回滚，各页状态、散字与已登记实收保持不变。
    实报哪怕导致余页无解也照常提交，规划端下次自然按实数试排。
 """
 
@@ -508,8 +512,28 @@ def dispatch_page(conn: sqlite3.Connection, batch_id: str, page_id: str) -> dict
 
 
 # ---------------------------------------------------------------------------
-# 报完工：登记实收、按对样规则拆版入账、重复上报幂等
+# 报完工：登记实收、按对样规则拆版入账、同拆报工、重复上报幂等
 # ---------------------------------------------------------------------------
+
+def _usage_as_actual(conn: sqlite3.Connection, page_id: str) -> list[dict]:
+    """按用字表全额估计的实收（空实报表的兜底）。"""
+    return [
+        {"char": u["char"], "size": u["size"], "count": u["count"]}
+        for u in conn.execute(
+            "SELECT char,size,count FROM usage_items WHERE page_id=?", (page_id,)
+        ).fetchall()
+    ]
+
+
+def _registered_actual(conn: sqlite3.Connection, page_id: str) -> list[dict]:
+    """该页先前登记的实收字数；没有登记（理论不可达）时按用字表全额估计。"""
+    ar = conn.execute(
+        "SELECT actual_json FROM page_actuals WHERE page_id=?", (page_id,)
+    ).fetchone()
+    if ar is not None:
+        return json.loads(ar["actual_json"])
+    return _usage_as_actual(conn, page_id)
+
 
 def complete_reports(conn: sqlite3.Connection, batch_id: str, req: CompleteRequest) -> dict:
     conn.execute("BEGIN IMMEDIATE")
@@ -520,14 +544,27 @@ def complete_reports(conn: sqlite3.Connection, batch_id: str, req: CompleteReque
         if batch is None:
             raise ServiceError(404, "batch_not_found", f"批次 {batch_id} 不存在")
 
+        # 预扫描：本请求涉及的页及其当前状态（页不存在时 404 先于任何写入抛出，
+        # 整单回滚）。借此识别“同拆报工”：留版页（printed）的对样页若在本请求中
+        # 新完工（dispatched -> printed），两版本轮一起拆，留版页本次上报不是重复。
+        pages_in_req: dict[str, sqlite3.Row] = {}
+        for rep in req.reports:
+            if rep.page_id in pages_in_req:
+                continue
+            page = conn.execute(
+                "SELECT * FROM pages WHERE id=? AND batch_id=?", (rep.page_id, batch_id)
+            ).fetchone()
+            if page is None:
+                raise ServiceError(404, "page_not_found", f"页 {rep.page_id} 不属于批次 {batch_id}")
+            pages_in_req[rep.page_id] = page
+        completing_now = {
+            pid for pid, p in pages_in_req.items() if p["status"] == "dispatched"
+        }
+
         seen_in_request: set[str] = set()
         for rep in req.reports:
             pid = rep.page_id
-            page = conn.execute(
-                "SELECT * FROM pages WHERE id=? AND batch_id=?", (pid, batch_id)
-            ).fetchone()
-            if page is None:
-                raise ServiceError(404, "page_not_found", f"页 {pid} 不属于批次 {batch_id}")
+            page = pages_in_req[pid]
 
             if pid in seen_in_request:
                 duplicates.append({
@@ -555,15 +592,45 @@ def complete_reports(conn: sqlite3.Connection, batch_id: str, req: CompleteReque
                 continue
 
             if page["status"] == "printed":
-                duplicates.append({
-                    "page_id": pid, "code": page["code"],
-                    "reason": "already_reported_waiting_pair",
-                    "message": "该页完工实收已登记，正在等对样页印完；重复上报不再覆盖、不再入账。",
-                })
-                conn.execute(
-                    "INSERT INTO completion_reports(batch_id,page_id,result,reason) VALUES(?,?, 'duplicate','already_reported_waiting_pair')",
-                    (batch_id, pid),
-                )
+                pair_id = page["pair_id"]
+                if pair_id and pair_id in completing_now:
+                    # 同拆报工：对样页本轮完工，两版一起拆、一起入账。
+                    if rep.actual:
+                        # 本次点出的留版实收：以本次为准（填 0 计零），覆盖先前估数。
+                        actual = [a.model_dump() for a in rep.actual]
+                        conn.execute(
+                            """UPDATE page_actuals
+                               SET actual_json=?, reported_at=datetime('now','localtime'),
+                                   report_count=report_count+1
+                               WHERE page_id=?""",
+                            (json.dumps(actual, ensure_ascii=False), pid),
+                        )
+                        reason = "same_split_actual"
+                        note = "同拆报工：留版实收以本次上报为准（填 0 计零），两版本轮一起入账。"
+                    else:
+                        # 没填留版实收：沿用先前登记的数。
+                        actual = _registered_actual(conn, pid)
+                        reason = "same_split_keep_registered"
+                        note = "同拆报工：留版实收未填，沿用先前登记的数，两版本轮一起入账。"
+                    conn.execute(
+                        "INSERT INTO completion_reports(batch_id,page_id,result,reason,detail) VALUES(?,?, 'accepted', ?, ?)",
+                        (batch_id, pid, reason, json.dumps({"actual": actual}, ensure_ascii=False)),
+                    )
+                    accepted.append({
+                        "page_id": pid, "code": page["code"], "title": page["title"],
+                        "actual": actual, "same_split": True, "message": note,
+                    })
+                else:
+                    duplicates.append({
+                        "page_id": pid, "code": page["code"],
+                        "reason": "already_reported_waiting_pair",
+                        "message": "该页完工实收已登记，正在等对样页印完；重复上报不再覆盖、不再入账。"
+                                   "（与对样页同一请求上报即按同拆报工受理）",
+                    })
+                    conn.execute(
+                        "INSERT INTO completion_reports(batch_id,page_id,result,reason) VALUES(?,?, 'duplicate','already_reported_waiting_pair')",
+                        (batch_id, pid),
+                    )
                 continue
 
             if page["status"] == "pending":
@@ -576,12 +643,7 @@ def complete_reports(conn: sqlite3.Connection, batch_id: str, req: CompleteReque
             actual = [a.model_dump() for a in rep.actual]
             if not actual:
                 # 允许空实报表：按用字表全额预计实收（演示中可直接照抄用字表）。
-                actual = [
-                    {"char": u["char"], "size": u["size"], "count": u["count"]}
-                    for u in conn.execute(
-                        "SELECT char,size,count FROM usage_items WHERE page_id=?", (pid,)
-                    ).fetchall()
-                ]
+                actual = _usage_as_actual(conn, pid)
             conn.execute(
                 "INSERT INTO page_actuals(page_id, actual_json) VALUES(?,?)",
                 (pid, json.dumps(actual, ensure_ascii=False)),
@@ -624,18 +686,8 @@ def complete_reports(conn: sqlite3.Connection, batch_id: str, req: CompleteReque
             if conn.execute("SELECT 1 FROM return_records WHERE page_id=?", (p["id"],)).fetchone():
                 continue  # 唯一约束之外的双保险
 
-            ar = conn.execute(
-                "SELECT actual_json FROM page_actuals WHERE page_id=?", (p["id"],)
-            ).fetchone()
-            if ar is not None:
-                actual = json.loads(ar["actual_json"])
-            else:  # 理论不可达
-                actual = [
-                    {"char": u["char"], "size": u["size"], "count": u["count"]}
-                    for u in conn.execute(
-                        "SELECT char,size,count FROM usage_items WHERE page_id=?", (p["id"],)
-                    ).fetchall()
-                ]
+            # 入账实数：同拆报工可能刚更新过，这里一律重读登记值。
+            actual = _registered_actual(conn, p["id"])
 
             delta_items = [
                 {"char": a["char"], "size": int(a["size"]), "delta": int(a["count"])}

@@ -6,7 +6,10 @@
   2. 演示种子批次：规划 -> 按顺序开排 -> 全额实收报完工 -> 散字守恒、10 页入账；
   3. 重复报同一页只入账一次；
   4. 开排闸门陷阱：所选页能发字但打头无解 -> 409 且散字照旧，改走可行头后结清；
-  5. 实报损耗使余页无解：完工仍照收、规划报无解；补字后按实数重排并走完。
+  5. 实报损耗使余页无解：完工仍照收、规划报无解；补字后按实数重排并走完；
+  6. 同拆报工：对样两页同一请求一起拆，留版实收以本次上报为准（不再误判重复按估数还字）；
+  7. 同拆请求夹带非法上报：整单退回，各页原状态、散字和实收保留；
+  8. 同拆实收填 0 计零；余页无解这笔实收也照常入账。
 
 用法：
     python3 scripts/selftest.py [BASE_URL]
@@ -213,6 +216,123 @@ def main() -> int:
          {"reports": [{"page_id": sids["B"], "actual": [{"char": "丙", "size": 16, "count": 3}]}]},
          expect_status=200)
     check("补字后余页全部印完", all(p["status"] == "returned" for p in batch(sid)["pages"]))
+
+    # ------------------------------------------------------------ 同拆报工
+    def setup_same_split(stock=6):
+        call("POST", "/api/admin/reset-demo", {}, expect_status=200)
+        call("POST", "/api/loose/adjust",
+             {"items": [{"char": "丁", "size": 16, "delta": stock}]}, expect_status=200)
+        payload = {
+            "name": "同拆报工",
+            "pages": [
+                {"code": "S1", "usage": [{"char": "丁", "size": 16, "count": 2}]},
+                {"code": "A", "pair_code": "B", "usage": [{"char": "丁", "size": 16, "count": 3}]},
+                {"code": "B", "pair_code": "A", "usage": [{"char": "丁", "size": 16, "count": 2}]},
+            ],
+        }
+        _, nb = call("POST", "/api/batches", payload, expect_status=201)
+        nid = nb["id"]
+        nids = {p["code"]: p["id"] for p in batch(nid)["pages"]}
+        return nid, nids
+
+    print("\n[7] 同拆报工：对样两页同一请求一起拆，留版实收以本次上报为准")
+    sid, sids = setup_same_split()
+    # A 先印完：空实收 -> 按用字表估数 丁×3 登记，留版等 B
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["A"]}, expect_status=200)
+    _, ca = call("POST", f"/api/batches/{sid}/complete",
+                 {"reports": [{"page_id": sids["A"], "actual": []}]}, expect_status=200)
+    check("A 对样未齐留版（本轮无入账）", ca["posted"] == [])
+    check("A 留版估数登记后丁=3", loose_map().get(("丁", 16)) == 3)
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["B"]}, expect_status=200)
+    check("B 发字后丁=1", loose_map().get(("丁", 16)) == 1)
+    # 同一请求同拆报工：A 实收 丁×2（损耗 1）、B 实收 丁×2
+    st, sc = call("POST", f"/api/batches/{sid}/complete",
+                  {"reports": [
+                      {"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+                      {"page_id": sids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+                  ]}, expect_status=200)
+    check("留版页同拆受理（非重复）",
+          any(a["page_id"] == sids["A"] and a.get("same_split") for a in sc["accepted"]))
+    check("留版页未被误判重复", not any(d["page_id"] == sids["A"] for d in sc["duplicates"]))
+    posted = {f["code"]: f["returns"] for f in sc["posted"]}
+    check("两版一起入账", set(posted) == {"A", "B"})
+    check("A 按实收 2 入账（不是估数 3）", posted.get("A") == [{"char": "丁", "size": 16, "count": 2}])
+    check("B 按实收 2 入账", posted.get("B") == [{"char": "丁", "size": 16, "count": 2}])
+    check("同拆后丁=5（1 余 + 2 + 2）", loose_map().get(("丁", 16)) == 5)
+    b7 = batch(sid)
+    check("页详情显示 A 入账实数 2",
+          page(b7, "A")["actual"] == [{"char": "丁", "size": 16, "count": 2}]
+          and page(b7, "A")["status"] == "returned")
+    _, recs7 = call("GET", f"/api/batches/{sid}/returns")
+    rmap7 = {r["code"]: r["returns"] for r in recs7["items"]}
+    check("还字记录显示入账实数",
+          rmap7.get("A") == [{"char": "丁", "size": 16, "count": 2}]
+          and rmap7.get("B") == [{"char": "丁", "size": 16, "count": 2}])
+    # 拆版后重报两页都标重复，散字与入账不变
+    _, dup7 = call("POST", f"/api/batches/{sid}/complete",
+                   {"reports": [
+                       {"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 9}]},
+                       {"page_id": sids["B"], "actual": [{"char": "丁", "size": 16, "count": 9}]},
+                   ]}, expect_status=200)
+    check("同拆后重报标 already_returned",
+          {d["reason"] for d in dup7["duplicates"]} == {"already_returned"})
+    check("重报后丁仍为 5", loose_map().get(("丁", 16)) == 5)
+    _, recs7b = call("GET", f"/api/batches/{sid}/returns")
+    check("入账仍 2 条", len(recs7b["items"]) == 2)
+
+    print("\n[8] 同拆请求夹带未开排页：整单退回，原状态/散字/实收保留")
+    sid, sids = setup_same_split()
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["A"]}, expect_status=200)
+    call("POST", f"/api/batches/{sid}/complete",
+         {"reports": [{"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 2}]}]},
+         expect_status=200)
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["B"]}, expect_status=200)
+    st, rb = call("POST", f"/api/batches/{sid}/complete",
+                  {"reports": [
+                      {"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 1}]},
+                      {"page_id": sids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+                      {"page_id": sids["S1"], "actual": []},
+                  ]}, expect_status=409)
+    check("整单退回 409 not_dispatched", rb["error"]["code"] == "not_dispatched")
+    b8 = batch(sid)
+    check("A 仍 printed 且实收保留 丁×2",
+          page(b8, "A")["status"] == "printed"
+          and page(b8, "A")["actual"] == [{"char": "丁", "size": 16, "count": 2}])
+    check("B 仍 dispatched、S1 仍 pending",
+          page(b8, "B")["status"] == "dispatched" and page(b8, "S1")["status"] == "pending")
+    check("散字照旧 丁=1", loose_map().get(("丁", 16)) == 1)
+    _, recs8 = call("GET", f"/api/batches/{sid}/returns")
+    check("退回后无入账记录", recs8["items"] == [])
+    _, ok8 = call("POST", f"/api/batches/{sid}/complete",
+                  {"reports": [
+                      {"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 1}]},
+                      {"page_id": sids["B"], "actual": [{"char": "丁", "size": 16, "count": 2}]},
+                  ]}, expect_status=200)
+    check("退回后同拆照常入账 丁=4", loose_map().get(("丁", 16)) == 4,
+          str(loose_map().get(("丁", 16))))
+
+    print("\n[9] 同拆实收填 0 计零；余页无解这笔实收也照常入账")
+    sid, sids = setup_same_split()
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["A"]}, expect_status=200)
+    call("POST", f"/api/batches/{sid}/complete",
+         {"reports": [{"page_id": sids["A"], "actual": []}]}, expect_status=200)
+    call("POST", f"/api/batches/{sid}/dispatch", {"page_id": sids["B"]}, expect_status=200)
+    st, zc = call("POST", f"/api/batches/{sid}/complete",
+                  {"reports": [
+                      {"page_id": sids["A"], "actual": [{"char": "丁", "size": 16, "count": 0}]},
+                      {"page_id": sids["B"], "actual": [{"char": "丁", "size": 16, "count": 0}]},
+                  ]}, expect_status=200)
+    zposted = {f["code"]: f["returns"] for f in zc["posted"]}
+    check("实收 0 计零入账", zposted.get("A") == [{"char": "丁", "size": 16, "count": 0}]
+          and zposted.get("B") == [{"char": "丁", "size": 16, "count": 0}])
+    check("0 实收不还字 丁=1", loose_map().get(("丁", 16)) == 1)
+    check("余页无解这笔实收也照常入账（响应 plan 无解）", zc["plan"]["feasible"] is False)
+    b9 = batch(sid)
+    check("A/B 已 returned、S1 仍 pending",
+          page(b9, "A")["status"] == "returned" and page(b9, "B")["status"] == "returned"
+          and page(b9, "S1")["status"] == "pending")
+    _, np9 = call("GET", f"/api/batches/{sid}/plan", expect_status=200)
+    check("规划按实际散字判无解并提示", np9["feasible"] is False and "无解" in np9["message"])
 
     print(f"\n== 结果：{PASS} 项通过，{FAIL} 项失败 ==")
     return 1 if FAIL else 0
